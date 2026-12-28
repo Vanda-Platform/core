@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use RuntimeException;
 
 /**
  * An uploaded file, stored in Orchid's `attachments` table:
@@ -63,6 +64,38 @@ class Attachment extends Model
     public function relativePath(): string
     {
         return $this->path.$this->name.($this->extension ? '.'.$this->extension : '');
+    }
+
+    /**
+     * Gives the file another address on its disk. A file several records point at (Orchid kept one
+     * copy of equal files) is copied, so the others keep theirs, unless they are moved together ($with).
+     *
+     * @param list<self> $with other records of the same file that move along
+     */
+    public function moveTo(string $path, string $name, array $with = []): void
+    {
+        $disk = Storage::disk($this->disk);
+        $from = $this->relativePath();
+        $to = $path.$name.($this->extension ? '.'.$this->extension : '');
+        if ($to === $from) {
+            return;
+        }
+
+        $records = [$this, ...$with];
+        $shared = self::query()->where(['disk' => $this->disk, 'path' => $this->path, 'name' => $this->name])
+            ->whereNotIn('id', array_map(static fn (self $record) => $record->id, $records))->exists();
+
+        // Records first: a disk that fails then takes them back.
+        $this->getConnection()->transaction(function () use ($disk, $records, $shared, $path, $name, $from, $to): void {
+            foreach ($records as $record) {
+                $record->update(['path' => $path, 'name' => $name]);
+            }
+
+            // A file lost from the disk has nothing to move: its record only gives the address up.
+            if ($disk->exists($from) && ! ($shared ? $disk->copy($from, $to) : $disk->move($from, $to))) {
+                throw new RuntimeException("The file [{$from}] could not be moved to [{$to}] on the disk [{$this->disk}].");
+            }
+        });
     }
 
     /**

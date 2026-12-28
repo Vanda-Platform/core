@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vanda\Tests\Fixtures;
 
 use Vanda\Actions\Button;
+use Vanda\Attachments\Attachment;
 use Vanda\Attributes\Action;
 use Vanda\Fields\Crop;
 use Vanda\Fields\Input;
@@ -31,6 +32,12 @@ final class UploadScreen extends Screen
 
     public ?int $logo = null;
 
+    /** @var list<int> */
+    public array $documents = [];
+
+    /** @var list<int> */
+    public array $manuals = [];
+
     public string $body = '';
 
     public string $note = '';
@@ -54,6 +61,9 @@ final class UploadScreen extends Screen
             Upload::make('any'),
             Upload::make('archive')->multiple()->details()->readonly(),
             Upload::make('logo')->accept('.svg'),
+            Upload::make('documents')->multiple()->group('documents')
+                ->editableLink(replace: fn (Attachment $holder) => $holder->group === 'documents' ?: 'Used by '.$holder->group),
+            Upload::make('manuals')->multiple()->group('manuals')->editableLink('manuals'),
             RichText::make('body')->uploads(1),
             RichText::make('note'),
             Repeater::make('slides')->fields([Input::make('title'), Upload::make('image')->image()->details()]),

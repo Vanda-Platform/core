@@ -257,3 +257,111 @@ it('sends the details to the browser only when the field shows them', function (
         ->and(fn () => Vanda\Fields\Upload::make('a')->avatar('Ivan')->details()->toSchema(new Vanda\Schema\SchemaContext(new UploadScreen, [])))
         ->toThrow(Vanda\VandaException::class, 'Remove ->details()');
 });
+
+function pdf(string $name, string $content = 'pdf'): UploadedFile
+{
+    return UploadedFile::fake()->createWithContent($name, $content);
+}
+
+it('gives an uploaded file a link made from its name', function () {
+    app()->setLocale('ru');
+
+    $file = upload('documents', pdf('IFU occlubrush, Optishine.pdf'))->assertOk()
+        ->assertJson(['name' => 'IFU occlubrush, Optishine.pdf', 'link' => 'IFU-occlubrush-Optishine', 'url' => '/storage/IFU-occlubrush-Optishine.pdf'])
+        ->assertJsonMissingPath('taken');
+    Storage::disk('public')->assertExists('IFU-occlubrush-Optishine.pdf');
+    expect(Storage::disk('public')->allFiles())->toHaveCount(1);
+
+    upload('documents', pdf('Инструкция 1.2.pdf'))->assertJson(['link' => 'Instruktsiya-1-2']);
+    upload('manuals', pdf('guide.pdf'))->assertJson(['link' => 'guide', 'url' => '/storage/manuals/guide.pdf']);
+    // Nothing to make a link from: it stays random, and the window offers to type one.
+    upload('documents', pdf('文.pdf'))->assertJson(fn ($json) => $json->whereType('url', 'string')->etc());
+
+    expect(Panel::test(UploadScreen::class)->node('documents'))->toMatchArray(['details' => true, 'linkBase' => '/storage/'])
+        ->and(Panel::test(UploadScreen::class)->node('manuals'))->toMatchArray(['linkBase' => '/storage/manuals/'])
+        ->and(Panel::test(UploadScreen::class)->node('files'))->not->toHaveKey('linkBase')
+        ->and(Attachment::query()->findOrFail($file->json('id'))->relativePath())->toBe('IFU-occlubrush-Optishine.pdf');
+});
+
+it('changes the link of a file, and the old one stops working', function () {
+    $id = upload('documents', pdf('1.pdf', 'first'))->json('id');
+    $save = fn (string $link, string $name = '2.pdf') => saveFile('documents', $id, ['name' => $name, 'link' => $link], ['documents' => [$id]]);
+
+    $save('IFU-occlubrush-optishine')->assertOk()
+        ->assertJson(['name' => '2.pdf', 'link' => 'IFU-occlubrush-optishine', 'url' => '/storage/IFU-occlubrush-optishine.pdf', 'value' => $id]);
+    Storage::disk('public')->assertMissing('1.pdf');
+    expect(Storage::disk('public')->get('IFU-occlubrush-optishine.pdf'))->toBe('first');
+
+    // A pasted address is cut down to the name; another letter case is the same file.
+    $save('https://site.ru/storage/ifu-Occlubrush-optishine.pdf')->assertOk()->assertJson(['link' => 'ifu-Occlubrush-optishine']);
+
+    foreach (['', '  ', 'Инструкция', 'a b', '../a', '-a', 'a.php', '.htaccess', str_repeat('a', 151)] as $wrong) {
+        $wrong === '../a'
+            ? $save($wrong)->assertOk()->assertJson(['url' => '/storage/a.pdf'])
+            : $save($wrong, 'not saved')->assertStatus(422)->assertJsonStructure(['errors' => ['link']]);
+    }
+    expect(Attachment::query()->findOrFail($id)->original_name)->toBe('2.pdf');
+});
+
+it('asks before a link is taken from another file', function () {
+    $old = upload('documents', pdf('price.pdf', 'old'))->json('id');
+    $uploaded = upload('documents', pdf('Price.pdf', 'new'))->assertOk()
+        ->assertJson(['link' => 'Price-2', 'taken' => ['link' => 'Price', 'holder' => $old]]);
+    $new = $uploaded->json('id');
+    $save = fn (array $details) => saveFile('documents', $new, ['name' => 'Прайс', ...$details], ['documents' => [$old, $new]]);
+
+    // Asked, and nothing has changed yet; an answer about another file is no answer.
+    $save(['link' => 'price'])->assertStatus(422)->assertJson(['errors' => [], 'taken' => ['link' => 'price', 'holder' => $old]]);
+    $save(['link' => 'price', 'replace' => $new])->assertStatus(422)->assertJsonPath('taken.holder', $old);
+    expect(Storage::disk('public')->get('price.pdf'))->toBe('old')
+        ->and(Attachment::query()->findOrFail($new)->original_name)->toBe('Price.pdf');
+
+    $saved = $save(['link' => 'price', 'replace' => $old])->assertOk()->assertJson(['name' => 'Прайс', 'url' => '/storage/price.pdf']);
+    $replaced = Attachment::query()->findOrFail($old);
+    expect(Storage::disk('public')->get('price.pdf'))->toBe('new')
+        ->and(Storage::disk('public')->get($replaced->relativePath()))->toBe('old')
+        ->and(Storage::disk('public')->allFiles())->toHaveCount(2)
+        ->and($saved->json('replaced'))->toHaveCount(1)
+        ->and($saved->json('replaced.0'))->toMatchArray(['id' => $old, 'link' => null, 'url' => $replaced->url()]);
+});
+
+it('never takes a link the field may not replace', function () {
+    Attachment::store(pdf('page.pdf', 'page'), 'public', 'pages')->moveTo('', 'page');
+    Storage::disk('public')->put('manual.pdf', 'by hand');
+    $id = upload('documents', pdf('page.pdf'))->assertJson(['link' => 'page-2'])->assertJsonMissingPath('taken')->json('id');
+    $save = fn (string $field, int $file, string $link) => saveFile($field, $file, ['name' => 'a', 'link' => $link, 'replace' => Attachment::query()->min('id')], [$field => [$file]]);
+
+    $save('documents', $id, 'page')->assertStatus(422)->assertJson(['errors' => ['link' => ['Used by pages']]]);
+    $save('documents', $id, 'manual')->assertStatus(422)->assertJsonStructure(['errors' => ['link']]);
+
+    // Without a rule in the code no link is given away.
+    $first = upload('manuals', pdf('a.pdf', 'first'))->json('id');
+    $second = upload('manuals', pdf('a.pdf', 'second'))->assertJson(['link' => 'a-2'])->assertJsonMissingPath('taken')->json('id');
+    saveFile('manuals', $second, ['name' => 'a', 'link' => 'a', 'replace' => $first], ['manuals' => [$second]])->assertStatus(422)->assertJsonStructure(['errors' => ['link']]);
+
+    expect(Storage::disk('public')->get('page.pdf'))->toBe('page')
+        ->and(Storage::disk('public')->get('manual.pdf'))->toBe('by hand')
+        ->and(Storage::disk('public')->get('manuals/a.pdf'))->toBe('first');
+});
+
+it('moves only its own copy of a file that several records share', function () {
+    $file = Attachment::store(pdf('a.pdf', 'shared'), 'public');
+    $twin = $file->replicate();
+    $twin->save();
+
+    $file->moveTo('', 'mine');
+    expect(Storage::disk('public')->get('mine.pdf'))->toBe('shared')
+        ->and(Storage::disk('public')->get($twin->refresh()->relativePath()))->toBe('shared');
+
+    // Moved together, they still share one file.
+    $other = $file->replicate();
+    $other->save();
+    $file->moveTo('', 'ours', [$other]);
+    Storage::disk('public')->assertMissing('mine.pdf');
+    expect($other->refresh()->relativePath())->toBe('ours.pdf');
+});
+
+it('keeps an editable link away from fields that store URLs', function () {
+    expect(fn () => Vanda\Fields\Upload::make('a')->target(Vanda\Fields\UploadTarget::Url)->editableLink()->toSchema(new Vanda\Schema\SchemaContext(new UploadScreen, [])))
+        ->toThrow(Vanda\VandaException::class, 'remove ->target()');
+});

@@ -4,13 +4,19 @@ declare(strict_types=1);
 
 namespace Vanda\Fields;
 
+use Closure;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Vanda\Attachments\Attachment;
+use Vanda\Attachments\LinkTaken;
 use Vanda\Layouts\Avatar;
 use Symfony\Component\Mime\MimeTypes;
+use Throwable;
 use Vanda\Schema\SchemaContext;
 use Vanda\VandaException;
 
@@ -62,6 +68,12 @@ final class Upload extends Field
     private ?string $directory = null;
 
     private bool $details = false;
+
+    /** The folder of editable links with a trailing slash ("" is the root of the disk), null without editableLink(). */
+    private ?string $linkDirectory = null;
+
+    /** @var null|Closure(Attachment, Attachment): (bool|string) */
+    private ?Closure $mayReplace = null;
 
     /** WebP quality (1–100) set with ->webp(), false after ->keepFormat(), null: the default (see webpQuality()). */
     private int|false|null $webp = null;
@@ -272,6 +284,34 @@ final class Upload extends Field
         return $this->details;
     }
 
+    /**
+     * Files get a readable link instead of a random one, and the "File details" window (see details())
+     * lets the user change it. A new file takes the link from its own name, "IFU Optishine.pdf" →
+     * /storage/IFU-Optishine.pdf, and a number at the end when that link is taken:
+     *
+     *     Upload::make('form.files')->multiple()->editableLink()             // /storage/price.pdf
+     *     Upload::make('form.files')->multiple()->editableLink('documents')  // /storage/documents/price.pdf
+     *
+     * The file itself moves on the disk, at once: the old link stops working. A link that opens another
+     * file is refused, unless $replace allows to take it over: true asks the user first, a string is the
+     * reason shown instead. The other file then gets a random link and stays wherever it is attached:
+     *
+     *     ->editableLink(replace: fn (Attachment $holder, Attachment $file) => $holder->group === 'docs' ?: 'Used by a page')
+     *
+     * Such a link keeps its address while the file behind it changes, so the web server must not let
+     * browsers keep it for days: send "Cache-Control: no-cache" for this folder.
+     *
+     * @param null|Closure(Attachment, Attachment): (bool|string) $replace
+     */
+    public function editableLink(string $directory = '', ?Closure $replace = null): static
+    {
+        $directory = trim($directory, '/');
+        $this->linkDirectory = $directory === '' ? '' : $directory.'/';
+        $this->mayReplace = $replace;
+
+        return $this->details();
+    }
+
     /** Never stored: a web server could run them, or they rewrite its rules (any "php" with digits too). */
     private const FORBIDDEN = ['php', 'phtml', 'phtm', 'phar', 'pht', 'phps', 'cgi', 'pl', 'py', 'rb', 'sh', 'asp', 'aspx', 'jsp', 'jspx', 'htaccess', 'htpasswd'];
 
@@ -318,6 +358,43 @@ final class Upload extends Field
     }
 
     /**
+     * Gives a file just uploaded the link made from its name (see editableLink()). Returns the question
+     * for the user when that link opens a file that may be replaced: until they answer, the new file
+     * has the next free one.
+     */
+    public function linkNew(Attachment $attachment): ?LinkTaken
+    {
+        if ($this->linkDirectory === null) {
+            return null;
+        }
+
+        $name = pathinfo($attachment->original_name, PATHINFO_FILENAME);
+        $link = trim(Str::limit(trim((string) preg_replace('/[^A-Za-z0-9_]+/', '-', Str::ascii($name, app()->getLocale())), '-_'), 100, ''), '-_');
+        if ($link === '') {
+            return null;
+        }
+
+        return $this->lockLinks(function () use ($attachment, $link): ?LinkTaken {
+            $taken = null;
+            try {
+                $this->holders($attachment, $link);
+            } catch (LinkTaken $exception) {
+                $taken = $exception;
+            } catch (ValidationException) {
+                // Someone else's link: only the next free one is left.
+            }
+
+            $free = $link;
+            for ($number = 2; $this->isTaken($attachment, $free); $number++) {
+                $free = $link.'-'.$number;
+            }
+            $attachment->moveTo((string) $this->linkDirectory, $free);
+
+            return $taken;
+        });
+    }
+
+    /**
      * The attachment behind one of the field's values, or null when the field does not hold this value.
      *
      * @param mixed $current what the field holds now
@@ -332,32 +409,167 @@ final class Upload extends Field
     }
 
     /**
-     * Saves what the "File details" window sent (see details()).
+     * Saves what the "File details" window sent (see details()). `replace` is the id of the file
+     * the user agreed to take the link from (see editableLink()).
      *
      * @param array<string, mixed> $details
+     * @return list<Attachment> files that had to give their link up
      *
      * @throws ValidationException
+     * @throws LinkTaken
      */
-    public function saveDetails(Attachment $attachment, array $details): void
+    public function saveDetails(Attachment $attachment, array $details): array
     {
+        if ($this->linkDirectory !== null && is_string($details['link'] ?? null)) {
+            $details['link'] = $this->linkName($details['link'], $attachment);
+        }
+
         $data = Validator::make($details, [
             'name' => ['required', 'string', 'max:255'],
             'alt' => ['nullable', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:2000'],
-        ], [], [
+            // A file that still has a random link may keep it: the window sends nothing then.
+            'link' => [...($this->linkOf($attachment) === null ? ['nullable'] : ['sometimes', 'required']), 'string', 'max:150', 'regex:/^[A-Za-z0-9][A-Za-z0-9_-]*$/'],
+            'replace' => ['nullable', 'integer'],
+        ], [
+            'link.regex' => __('vanda::upload.link_format'),
+        ], [
             'name' => __('vanda::upload.name'),
             'alt' => __('vanda::upload.alt'),
             'description' => __('vanda::upload.description'),
+            'link' => __('vanda::upload.link'),
         ])->validate();
 
         $blank = static fn (string $key): ?string => trim((string) ($data[$key] ?? '')) === '' ? null : trim((string) $data[$key]);
 
-        $attachment->update([
+        $columns = [
             'original_name' => trim($data['name']),
             // Only pictures have an alternative text; the window does not ask for it elsewhere.
             ...($attachment->isImage() ? ['alt' => $blank('alt')] : []),
             'description' => $blank('description'),
-        ]);
+        ];
+
+        $link = $this->linkDirectory === null ? null : $blank('link');
+        if ($link === null || $link === $this->linkOf($attachment)) {
+            $attachment->update($columns);
+
+            return [];
+        }
+
+        return $this->lockLinks(function () use ($attachment, $columns, $link, $data): array {
+            $holders = $this->holders($attachment, $link, isset($data['replace']) ? (int) $data['replace'] : null);
+
+            $disk = Storage::disk($attachment->disk);
+            $old = ($holders[0] ?? null)?->relativePath();
+            try {
+                $attachment->getConnection()->transaction(function () use ($attachment, $columns, $link, $holders): void {
+                    if ($holders !== []) {
+                        $holders[0]->moveTo(date('Y/m/d').'/', Str::random(40), array_slice($holders, 1));
+                    }
+                    $attachment->moveTo((string) $this->linkDirectory, $link);
+                    $attachment->update($columns);
+                });
+            } catch (Throwable $exception) {
+                // The records are back where they were: the replaced file goes back to its link too.
+                if ($old !== null && ! $disk->exists($old) && $disk->exists($holders[0]->relativePath())) {
+                    $disk->move($holders[0]->relativePath(), $old);
+                }
+
+                throw $exception;
+            }
+
+            return $holders;
+        });
+    }
+
+    /**
+     * The editable part of the file's link, or null while the link is a random one.
+     */
+    private function linkOf(Attachment $attachment): ?string
+    {
+        return $this->linkDirectory !== null && $attachment->path === $this->linkDirectory ? $attachment->name : null;
+    }
+
+    /**
+     * What the user typed or pasted, down to the name: "https://site.ru/storage/price.pdf" → "price".
+     */
+    private function linkName(string $link, Attachment $attachment): string
+    {
+        $link = trim($link);
+        $link = str_contains($link, '/') ? (string) Str::afterLast(rtrim($link, '/'), '/') : $link;
+        $suffix = '.'.strtolower((string) $attachment->extension);
+
+        return $suffix !== '.' && str_ends_with(strtolower($link), $suffix) ? substr($link, 0, -strlen($suffix)) : $link;
+    }
+
+    /**
+     * Records of the file this link opens now, all of which may give it up; none when it is free.
+     *
+     * @return list<Attachment>
+     *
+     * @throws ValidationException when the link has to stay with its file
+     * @throws LinkTaken when the user has not agreed to replace that file ($agreed is its id)
+     */
+    private function holders(Attachment $attachment, string $link, ?int $agreed = null): array
+    {
+        $holders = $this->recordsAt($attachment, $link);
+        if ($holders === []) {
+            // A file on the disk that no record knows about is not ours to overwrite.
+            return $this->isTaken($attachment, $link) ? throw $this->refused(__('vanda::upload.link_taken')) : [];
+        }
+
+        foreach ($holders as $holder) {
+            $answer = $this->mayReplace === null ? false : ($this->mayReplace)($holder, $attachment);
+            if ($answer !== true) {
+                throw $this->refused(is_string($answer) ? $answer : __('vanda::upload.link_taken'));
+            }
+        }
+
+        return $holders[0]->id === $agreed ? $holders : throw new LinkTaken($link, $holders[0]);
+    }
+
+    private function refused(string $message): ValidationException
+    {
+        return ValidationException::withMessages(['link' => [$message]]);
+    }
+
+    /**
+     * Other records at this link. Letter case makes no difference: "IFU.pdf" and "ifu.pdf" are
+     * one file on some disks, and one link to people.
+     *
+     * @return list<Attachment>
+     */
+    private function recordsAt(Attachment $attachment, string $link): array
+    {
+        return Attachment::query()
+            ->where(['disk' => $attachment->disk, 'path' => $this->linkDirectory, 'extension' => $attachment->extension])
+            ->whereRaw('lower(name) = ?', [strtolower($link)])
+            ->whereKeyNot($attachment->id)
+            ->orderBy('id')->get()->all();
+    }
+
+    private function isTaken(Attachment $attachment, string $link): bool
+    {
+        // The file's own link in another letter case is not somebody else's.
+        if (strcasecmp((string) $this->linkOf($attachment), $link) === 0) {
+            return false;
+        }
+
+        return $this->recordsAt($attachment, $link) !== []
+            || Storage::disk($attachment->disk)->exists($this->linkDirectory.$link.($attachment->extension ? '.'.$attachment->extension : ''));
+    }
+
+    /**
+     * One change of links at a time: two files uploaded together must not get the same one.
+     *
+     * @template T
+     *
+     * @param Closure(): T $change
+     * @return T
+     */
+    private function lockLinks(Closure $change): mixed
+    {
+        return Cache::lock('vanda.attachments.links', 30)->block(10, $change);
     }
 
     /**
@@ -370,6 +582,7 @@ final class Upload extends Field
         return [
             ...$attachment->toUpload(),
             ...($this->details ? ['alt' => $attachment->alt, 'description' => $attachment->description] : []),
+            ...($this->linkDirectory !== null ? ['link' => $this->linkOf($attachment)] : []),
             'value' => $this->valueOf($attachment),
         ];
     }
@@ -453,6 +666,10 @@ final class Upload extends Field
             throw new VandaException("Upload [{$this->path()}] is an ->avatar(), which has no list of files to open ->details() from. Remove ->details(), or use ->image() instead of ->avatar().");
         }
 
+        if ($this->linkDirectory !== null && $this->target !== UploadTarget::Id) {
+            throw new VandaException("Upload [{$this->path()}] keeps the file's URL (->target()), which ->editableLink() would break when the link changes. Keep the attachment id instead: remove ->target().");
+        }
+
         return [
             'multiple' => $this->multiple,
             'accept' => $this->accept,
@@ -464,6 +681,7 @@ final class Upload extends Field
             'customCrop' => $this->customCrop,
             'webp' => $this->webpQuality(),
             'details' => $this->details,
+            'linkBase' => $this->linkDirectory === null ? null : (new Attachment(['disk' => $this->disk ?? (string) config('vanda.attachments.disk', 'public'), 'path' => $this->linkDirectory, 'name' => '']))->url(),
         ];
     }
 

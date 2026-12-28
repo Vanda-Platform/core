@@ -22,6 +22,8 @@ use Vanda\Actions\Button;
 use Vanda\Actions\ModalToggle;
 use Vanda\Activity\ActivityContext;
 use Vanda\Activity\ActivityLog;
+use Vanda\Attachments\Attachment;
+use Vanda\Attachments\LinkTaken;
 use Vanda\Attributes\Action;
 use Vanda\Attributes\Updated;
 use Vanda\Fields\Field;
@@ -151,13 +153,17 @@ final class ScreenRuntime
             return [422, ['errors' => [$path => $exception->validator->errors()->all()]]];
         }
 
-        return [200, $field->describeFile($attachment)];
+        $taken = $field->linkNew($attachment);
+
+        return [200, [...$field->describeFile($attachment), ...($taken === null ? [] : ['taken' => $taken->toArray()])]];
     }
 
     /**
      * Saves the name, alternative text and description of a file in an Upload field with ->details()
      * (JSON request with type=file). The browser's values are applied first, so the file may be one
      * just uploaded; only a file the field holds after that, checked by Upload::sanitize(), is touched.
+     * With ->editableLink() the answer may be a question instead (`taken`: the link opens another file),
+     * and `replaced` lists the files of this field that gave their link up.
      *
      * @param array<string, mixed> $client
      * @param array<string, mixed> $details
@@ -176,12 +182,17 @@ final class ScreenRuntime
             ?? throw new HttpException(404, "The Upload field [{$path}] on ".$this->screen::class.' does not hold this file.');
 
         try {
-            $field->saveDetails($attachment, $details);
+            $replaced = $field->saveDetails($attachment, $details);
         } catch (ValidationException $exception) {
             return [422, ['errors' => $exception->errors()]];
+        } catch (LinkTaken $taken) {
+            return [422, ['errors' => [], 'taken' => $taken->toArray()]];
         }
 
-        return [200, $field->describeFile($attachment)];
+        $held = data_get($this->state(), $path);
+        $replaced = array_filter($replaced, static fn (Attachment $file) => $field->attachmentIn($held, $field->valueOf($file)) !== null);
+
+        return [200, [...$field->describeFile($attachment), ...($replaced === [] ? [] : ['replaced' => array_map($field->describeFile(...), array_values($replaced))])]];
     }
 
     /**
